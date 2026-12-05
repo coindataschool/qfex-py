@@ -141,6 +141,41 @@ class TraderStrategy:
         """
         return
 
+    async def on_order_update(self, orsp: Dict[str, Any]) -> None:
+        """
+        Fires for EVERY order_response (any status, any order type,
+        any symbol), after _handle_order_response (base_client.py) has
+        done its own bookkeeping for it — on_fill/on_stop_order_resolved
+        dispatch and resolving any waiting request. Unlike on_fill, which
+        only fires when an order's remaining quantity drops, this also
+        sees ACKs, cancels and every reject-family status, so a strategy
+        can react to order outcomes in general (e.g. count consecutive
+        rejections).
+
+        Runs inside the trade receive loop: don't await anything here
+        that needs another trade response to complete (a placement or
+        cancel), or it stalls until that request times out. Spawn a task
+        for that instead. Exceptions are logged and swallowed.
+
+        Default is a no-op.
+        """
+        return
+
+    async def on_trade_error(self, err: Dict[str, Any]) -> None:
+        """
+        Fires for a top-level {"err": {...}} rejection on the trade
+        socket (e.g. ServerError), after any request waiting on it has
+        been resolved. These never arrive as an order_response, so
+        on_order_update doesn't see them. `err` is QFEX's error object
+        (error_code, message, incoming_message). Not called for a
+        cancel_stop_order error about a stop order already known to have
+        resolved (see _handle_trade_error) — that one is expected.
+
+        Same rules as on_order_update: runs inside the trade receive
+        loop, exceptions are logged and swallowed. Default is a no-op.
+        """
+        return
+
     async def on_bbo(self, bbo: "BBO") -> None:
         pass
 

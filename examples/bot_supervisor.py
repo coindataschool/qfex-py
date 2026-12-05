@@ -588,7 +588,7 @@ class Supervisor:
                     why,
                 )
                 if new == "paused":
-                    notify(f"Bot paused: costs turned bad after the weekly target{why}")
+                    notify(f"Bot paused after the weekly target{why}")
                 elif new == "capped":
                     self.cap_week = wk
                     notify(
@@ -626,6 +626,13 @@ class Supervisor:
             return "capped", ""
         if not POST_TARGET_TRADING:
             return "capped", " (weekly taker target reached)"
+        if not self.pnl_snaps:
+            # cost_between() reads "no snapshots" as $0 of cost, which
+            # would pass both checks below no matter what trading after
+            # the target really costs. Hold off instead. Not sticky (no
+            # paused_until): trading resumes on the first refresh that
+            # finds snapshots.
+            return "paused", f" (no P&L snapshots in {PNL_LEDGER} — can't check the post-target budget)"
         t_cross = cross_time(self.taker_rows, target) or now_e
         self.post_cost = cost_between(self.pnl_snaps, t_cross, now_e)
         if self.post_cost > POST_TARGET_BUDGET:

@@ -4,6 +4,7 @@ import os
 import signal
 from datetime import datetime
 from decimal import Decimal
+from typing import Optional
 
 from qfex2 import (
     QFEXConfig,
@@ -27,6 +28,29 @@ from qfex2.perpetual_market_making import (
 # Unlike a one-shot script that places once and never reprices, this runs
 # indefinitely: quoting while flat, managing stop-loss/take-profit exits
 # once a position opens.
+
+
+def decimal_or_none(value: str) -> Optional[Decimal]:
+    """
+    argparse type for an option that takes a number or 'none' (any case)
+    to turn the feature off. Plain type=Decimal can't express that:
+    Decimal('none') raises InvalidOperation, which argparse doesn't
+    catch, so the documented 'none' crashed with a traceback. NaN and
+    Infinity are refused the same way as any other bad value.
+    """
+    if value.strip().lower() == "none":
+        return None
+    try:
+        parsed = Decimal(value)
+    except ArithmeticError:
+        raise argparse.ArgumentTypeError(
+            f"expected a number or 'none', got {value!r}"
+        ) from None
+    if not parsed.is_finite():
+        raise argparse.ArgumentTypeError(
+            f"expected a finite number or 'none', got {value!r}"
+        )
+    return parsed
 
 
 async def main() -> None:
@@ -131,7 +155,7 @@ async def main() -> None:
     # repeated here, so the calibrated values live in exactly one place.
     parser.add_argument(
         "--quote-pause-spread",
-        type=Decimal,
+        type=decimal_or_none,
         default=Decimal("0.002"),
         help="pause quoting when the BBO spread, as a fraction of mid, stays "
         "above this for --quote-pause-spread-bad-ticks consecutive ticks "

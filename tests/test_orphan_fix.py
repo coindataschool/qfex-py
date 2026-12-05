@@ -52,7 +52,9 @@ async def test_on_time_alo_ack_not_cancelled():
 
 async def test_late_non_alo_not_cancelled():
     c = make_client()
-    for typ in ("MARKET", "STOP_LOSS", "TAKE_PROFIT"):
+    # Late STOP_LOSS/TAKE_PROFIT ACKs are orphans too and are cancelled
+    # through the stop-order registry — see test_report_fixes.py.
+    for typ in ("MARKET",):
         c._recently_timed_out_oids.insert("coid-" + typ)
         await c._handle_order_response(orsp("coid-" + typ, typ=typ, oid="oid-" + typ))
     await settle()

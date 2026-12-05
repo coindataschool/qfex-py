@@ -59,6 +59,12 @@ _ALO_REJECT_STATUSES = (
     "RATE_LIMITED",
     "REJECTED_TOO_MANY_OPEN_ORDERS",
     "REJECTED_OPEN_INTEREST_LIMIT",
+    # Generic add_order rejections QFEX also sends for stop orders (see
+    # _STOP_REJECT_STATUSES below for where each was first seen). They
+    # were missing here, so an ALO rejected this way never resolved its
+    # wait and the caller sat out the full order_update_timeout_s.
+    "INVALID_PRICE",
+    "INVALID_QUANTITY",
 )
 # ACK (accepted, resting on book) is terminal for an ALO placement wait —
 # unlike IOC/MARKET, where ACK is just a waypoint before the real

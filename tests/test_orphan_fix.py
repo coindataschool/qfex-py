@@ -82,8 +82,9 @@ async def test_orphan_cancel_rejected_no_retry():
 
 def make_strategy(tmp="/tmp/trig_test.jsonl"):
     c = make_client()
+    # mark gate off here — these tests feed no mark_price; test_mark_gate.py switches it on.
     cfg = PerpetualMarketMakingConfig(order_amount=Decimal("0.01"), bid_spread=Decimal("0.0003"),
-                                      ask_spread=Decimal("0.0003"))
+                                      ask_spread=Decimal("0.0003"), quote_pause_mark_gap=None)
     s = PerpetualMarketMakingStrategy(c, "GOLD-USD", cfg, trigger_log_file=tmp)
     c.strategy = s
     c._trade_ready.set()   # tests run as if the trade session is up

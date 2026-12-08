@@ -187,6 +187,25 @@ async def main() -> None:
         "still elapse before quoting resumes.",
     )
     parser.add_argument(
+        "--quote-pause-mark-gap",
+        type=decimal_or_none,
+        default=Decimal("0.0003"),
+        help="no new quotes, and resting quotes cancelled, while the distance "
+        "between mark_price and the BBO mid, as a fraction of the mid, is "
+        "above this (default %(default)s = 3 bps) or while no mark_price "
+        "newer than 10 s is known. Pass 'none' to disable the mark gate. An "
+        "open position is never affected. See "
+        "PerpetualMarketMakingStrategy._update_mark_gate.",
+    )
+    parser.add_argument(
+        "--quote-resume-mark-gap",
+        type=Decimal,
+        default=Decimal("0.0002"),
+        help="the mark gate opens again once that distance is strictly below "
+        "this (default %(default)s = 2 bps). Must be below "
+        "--quote-pause-mark-gap.",
+    )
+    parser.add_argument(
         "--leverage",
         type=int,
         default=5,
@@ -275,6 +294,8 @@ async def main() -> None:
             quote_pause_spread=args.quote_pause_spread,
             quote_pause_spread_bad_ticks=args.quote_pause_spread_bad_ticks,
             quote_resume_spread=args.quote_resume_spread,
+        quote_pause_mark_gap=args.quote_pause_mark_gap,
+        quote_resume_mark_gap=args.quote_resume_mark_gap,
         )
     except ValueError as e:
         parser.error(str(e))

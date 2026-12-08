@@ -21,6 +21,7 @@ def make_client():
         c.cancels.append((order_id, symbol))
         return {"final_order_response": {"status": "CANCELLED"}}
     c._send_cancel_and_wait = fake_cancel
+    c._balance_known = True   # a running bot with a complete balance_response (the balance gate)
     return c
 
 

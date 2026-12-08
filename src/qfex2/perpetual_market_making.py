@@ -75,7 +75,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from .base_client import _CANCEL_GONE_STATUSES, QFEXTradeError
+from .base_client import _CANCEL_GONE_STATUSES, QFEXTradeError, _finite_decimal
 from .trader_client import QFEXTraderClient
 from .models import BBO, Side
 from .strategy import TraderStrategy
@@ -317,7 +317,7 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         # Added 2026-11-13: account realised P&L + fees, one JSON line whenever either
         # changes; the supervisor uses it to judge recent cost per $10k.
         self.pnl_ledger_file = pnl_ledger_file
-        self._pnl_last: Optional[Tuple[float, float]] = None
+        self._pnl_last: Optional[Tuple[Optional[float], Optional[float]]] = None
 
         # Appends one JSONL record per successfully-ACKed STOP_LOSS/
         # TAKE_PROFIT placement — trigger_price, order_id, side, and
@@ -558,6 +558,10 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         self._filled_before_tracked: set = set()
         # _place_quote calls currently waiting for their ACK.
         self._quote_placements_in_flight = 0
+        # when the fence was armed — a balance received after it can end an
+        # expired fence as flat (see _fill_fence_active)
+        self._fill_fence_armed_at: float = 0.0
+        self._fill_fence_unknown_logged = False
         # 2026-11-23: the fence lifts as soon as the exchange position moves away
         # from its value at arming (not only when it equals the expected value),
         # and it is checked on every tick. Before, a trip that opened and closed
@@ -623,7 +627,14 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
             if orsp.get("status") != "FILLED" or otype in (None, "ALO"):
                 return
             qty = float(fill["filled_qty_delta"])
-            px = float(orsp.get("price") or 0.0)
+            px_d = _finite_decimal(orsp.get("price"))
+            if px_d is None:
+                # unknown price -> no ledger row (never a 0-notional one)
+                self.client.log.warning(
+                    "taker fill without a usable price — not written to the ledger: order_id=%s",
+                    orsp.get("order_id"))
+                return
+            px = float(px_d)
             if qty <= 0 or px <= 0:
                 return
             rec = {
@@ -643,19 +654,30 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
 
     def on_balance(self, br: Dict[str, Any]) -> None:
         """Append an account P&L snapshot (realised P&L, fees, funding) to
-        pnl_ledger_file when realised P&L or fees changed. Never raises. Added 2026-11-13."""
+        pnl_ledger_file when realised P&L or fees changed. Never raises. Added 2026-11-13.
+        A snapshot without a usable realised P&L or fees is written with both
+        null (unknown, never 0, never the previous value); unknown funding is
+        written as null; a failed write is retried next time."""
         if not self.pnl_ledger_file:
             return
         try:
-            realised = float(br.get("realised_pnl") or 0.0)
-            fees = float(br.get("fees") or 0.0)
+            realised_d = _finite_decimal(br.get("realised_pnl"))
+            fees_d = _finite_decimal(br.get("fees"))
+            # an incomplete snapshot is written as unknown (both null), so
+            # the supervisor never falls back to the older, valid one.
+            if realised_d is None or fees_d is None:
+                self.client.log.warning("balance without usable realised_pnl/fees — P&L snapshot written as unknown")
+                realised = fees = None
+            else:
+                realised, fees = float(realised_d), float(fees_d)
             if self._pnl_last == (realised, fees):
                 return
-            self._pnl_last = (realised, fees)
+            funding = _finite_decimal(br.get("net_funding"))
             rec = {"t": round(time.time(), 3), "realised": realised, "fees": fees,
-                   "funding": float(br.get("net_funding") or 0.0)}
+                   "funding": None if funding is None else float(funding)}
             with open(self.pnl_ledger_file, "a") as fh:
                 fh.write(json.dumps(rec) + "\n")
+            self._pnl_last = (realised, fees)
         except Exception:
             self.client.log.exception("pnl ledger write failed (trading unaffected)")
 
@@ -991,6 +1013,14 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         if self._price_feed_circuit_breaker_tripped:
             return  # hard-stop mode only: one-shot, never resumes
         self._update_spread_gate(bbo)
+        if not self.client.is_position_known(self.symbol):
+            # no complete position_response (yet, or since the last
+            # incomplete one / reconnect) — place and cancel nothing.
+            self._log_bbo_close_skip(
+                "position for %s is UNKNOWN (no complete position_response) — "
+                "placing and cancelling nothing until one arrives", self.symbol,
+            )
+            return
         reason = self._active_breaker_reason()
         if reason is not None and self.cfg.breaker_hard_stop:
             await self._handle_price_feed_broken(reason)
@@ -1017,10 +1047,12 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
             # the OTHER side just filled fully and closed us out), cancel
             # the leftover leg. QFEX does not do this for you.
             await self._cancel_stop_orders_if_any()
-            if paused or self.draining:
-                # Circuit breaker active (or cooling down): pull any
-                # resting quotes and do not place new ones. Runs every
-                # paused tick; a no-op once nothing is resting.
+            # an unknown balance pulls resting quotes too, not only new ones
+            if paused or self.draining or not self.client.is_balance_known():
+                # Circuit breaker active (or cooling down), draining, or the
+                # balance unknown: pull any resting quotes and do not place
+                # new ones. Runs every such tick; a no-op once nothing is
+                # resting.
                 await self._cancel_quotes_if_any()
                 return
             await self._quote(bbo)
@@ -1140,6 +1172,8 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
             else:
                 base = exch
                 self._fill_fence_base = exch
+                self._fill_fence_armed_at = time.monotonic()
+                self._fill_fence_unknown_logged = False
             self._fill_fence_pos = base + signed
             self._fill_fence_until = time.monotonic() + self.FILL_FENCE_S
             rem = orsp.get("quantity_remaining")
@@ -1170,11 +1204,26 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
             self._fill_fence_pos = None      # the exchange has reported the fill
             return False
         if time.monotonic() >= self._fill_fence_until:
-            self.client.log.warning(
-                "fill fence expired after %.1f s: exchange position %s, expected %s",
-                self.FILL_FENCE_S, pos, self._fill_fence_pos)
-            self._fill_fence_pos = None
-            return False
+            # no matching position_response — the position is unknown, never
+            # flat. Only a complete balance received after the fill with
+            # position_margin 0 ends the fence as flat; position_margin > 0 is
+            # proof of an open position.
+            bal = self.client.balance
+            at = getattr(self.client, "balance_at", None)
+            if (self.client.is_balance_known() and at is not None and at > self._fill_fence_armed_at
+                    and bal.position_margin == 0):
+                self.client.log.warning(
+                    "fill fence expired after %.1f s: exchange position %s, expected %s; the balance "
+                    "since the fill shows position_margin 0 — flat", self.FILL_FENCE_S, pos, self._fill_fence_pos)
+                self._fill_fence_pos = None
+                return False
+            if not self._fill_fence_unknown_logged:
+                self._fill_fence_unknown_logged = True
+                self.client.log.error(
+                    "fill fence expired after %.1f s: exchange still shows position %s, the fills say %s "
+                    "(position_margin %s) — position UNKNOWN: no quotes until the exchange reports "
+                    "the position", self.FILL_FENCE_S, pos, self._fill_fence_pos,
+                    bal.position_margin if self.client.is_balance_known() else "unknown")
         return True
 
     BBO_CLOSE_SKIP_LOG_S = 10.0
@@ -1688,6 +1737,13 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         closed = False
         for attempt in range(1, max_attempts + 1):
             position = self.client.get_position(self.symbol)
+            if not self.client.is_position_known(self.symbol):
+                # an unknown position is neither flat nor closable by size.
+                self.client.log.critical(
+                    "circuit breaker: %s position UNKNOWN before market-close "
+                    "attempt %d — cannot size a close", self.symbol, attempt,
+                )
+                continue
             if position.position == 0:
                 self.client.log.critical(
                     "circuit breaker: %s position confirmed flat before "
@@ -2026,9 +2082,16 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         if self._fill_fence_active():
             self.client.log.debug("%s not placed: fill fence active", label)
             return
-        if self.client.get_position(self.symbol).position != 0:
+        if (not self.client.is_position_known(self.symbol)
+                or self.client.get_position(self.symbol).position != 0):
             # a tick that started flat but the position_response has arrived since
+            # (or the position became unknown meanwhile)
             self.client.log.debug("%s not placed: position open", label)
+            return
+        if not self.client.is_balance_known():
+            # an unknown balance releases no new quote, like an unknown position
+            self._log_bbo_close_skip(
+                "balance UNKNOWN (no complete balance_response) — placing no quotes until one arrives")
             return
         self._quote_placements_in_flight += 1
         try:

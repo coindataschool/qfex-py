@@ -6,7 +6,7 @@ import logging
 import random
 import secrets
 import time
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Protocol, Tuple
 
 import websockets
@@ -281,6 +281,32 @@ _REDACTED_LOG_KEYS = frozenset(
 )
 
 
+def _finite_decimal(value: Any) -> Optional[Decimal]:
+    """Decimal of a value QFEX sent, or None (= unknown) if it is missing, not
+    a number, NaN or infinite. Never a substitute like 0."""
+    if value is None or isinstance(value, (bool, dict, list)):
+        return None
+    try:
+        d = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return d if d.is_finite() else None
+
+
+# a position_response without a usable value for either of these leaves
+# the position UNKNOWN (see is_position_known). The other fields are stored
+# as None (unknown) when missing or invalid, never as 0.
+_POSITION_REQUIRED_FIELDS = ("position", "average_price")
+_POSITION_OPTIONAL_FIELDS = (
+    "margin_alloc", "realised_pnl", "unrealised_pnl", "net_funding", "open_orders",
+    "open_quantity", "leverage", "initial_margin", "maintenance_margin",
+)
+_BALANCE_FIELDS = (
+    "deposit", "realised_pnl", "unrealised_pnl", "net_funding", "order_margin",
+    "position_margin", "available_balance",
+)
+
+
 def _redact_for_log(msg: Any) -> Any:
     """
     Returns a copy of `msg` safe to log: any dict key in
@@ -392,6 +418,16 @@ class _QFEXBaseClient:
         # returns the same all-zero default PositionState in both cases.
         # See wait_position_known().
         self._position_seen: Dict[str, asyncio.Event] = {}
+        # symbols whose last position_response was incomplete — the last
+        # good state is kept in self.positions, but it is not trusted.
+        self._position_unknown: set = set()
+        # False until a complete balance_response, and after an incomplete one.
+        self._balance_known = False
+        self.balance_at: Optional[float] = None   # see _update_balance
+        # what the current trade session has shown about positions — see
+        # _infer_flat_positions(). Both reset when the session ends.
+        self._positions_subscribed = False     # {"subscribed": "positions"} received
+        self._position_reported: set = set()   # symbols with any position_response
 
         # Sequence tracking for MDS feeds
         self._mds_seq_last: Dict[Tuple[str, str], int] = {}  # (channel, symbol) -> seq
@@ -648,6 +684,45 @@ class _QFEXBaseClient:
     def get_position(self, symbol: str) -> PositionState:
         return self.positions.get(symbol, PositionState(symbol=symbol))
 
+    def _mark_positions_unknown(self) -> None:
+        """A trade session ended — the positions it reported are no longer
+        confirmed. Trading waits for a position_response of the next session,
+        the same gate as on first start (is_position_known)."""
+        for sym in set(self.positions) | set(self.cfg.symbol_list):
+            self._position_unknown.add(sym)
+            self._position_seen.setdefault(sym, asyncio.Event()).clear()
+        self._balance_known = False   # same for the balance
+        self._positions_subscribed = False   # both proofs must come again
+        self._position_reported.clear()
+
+    def _infer_flat_positions(self) -> None:
+        """QFEX sends no position_response for a symbol that never had a
+        position (measured 2026-12-05). Such a symbol is known and flat once
+        the current session has both proofs: {"subscribed": "positions"} and a
+        complete balance_response with position_margin 0 and order_margin 0.
+        Any position_response for the symbol takes precedence, earlier or
+        later. Once made, the inference holds until such a message or the end
+        of the session: this client's own resting quotes raise order_margin,
+        and every later change of the position is reported by its own
+        position_response."""
+        if not (self._positions_subscribed and self._balance_known
+                and self.balance.position_margin == 0 and self.balance.order_margin == 0):
+            return
+        for sym in set(self.positions) | set(self.cfg.symbol_list):
+            if sym in self._position_reported or self.is_position_known(sym):
+                continue
+            # leverage is not part of the proof: unknown, never 0
+            self.positions[sym] = PositionState(symbol=sym, leverage=None)
+            self._position_unknown.discard(sym)
+            self._position_seen.setdefault(sym, asyncio.Event()).set()
+            self.log.info(
+                "no position_response for %s, positions subscribed and balance "
+                "reports position_margin 0 and order_margin 0 — position known flat", sym)
+
+    def is_balance_known(self) -> bool:
+        """True while self.balance holds a complete balance_response."""
+        return self._balance_known
+
     async def wait_position_known(
         self, symbol: str, timeout: Optional[float] = None
     ) -> bool:
@@ -679,13 +754,18 @@ class _QFEXBaseClient:
 
     def is_position_known(self, symbol: str) -> bool:
         """
-        Non-blocking form of wait_position_known(): True once the current
-        trade session has delivered a position_response for `symbol`.
-        QFEX sends none for a symbol the account has never held, so False
-        can also just mean flat.
+        Non-blocking form of wait_position_known(): True once a complete
+        position_response for `symbol` has been applied (or the symbol was
+        inferred flat, see _infer_flat_positions) and nothing has made it
+        unknown since: an incomplete position_response, or the end of the
+        trade session (see _forget_position_snapshots). While False,
+        get_position() returns the last known state (or the all-zero
+        default), which must not be acted on.
         """
         event = self._position_seen.get(symbol)
-        return event is not None and event.is_set()
+        if event is not None and not event.is_set():
+            return False
+        return symbol in self.positions and symbol not in self._position_unknown
 
     def _forget_position_snapshots(self) -> None:
         """
@@ -1798,6 +1878,7 @@ class _QFEXBaseClient:
                 # session re-authenticates successfully.
                 self._trade_ready.clear()
                 self._forget_position_snapshots()
+                self._mark_positions_unknown()
                 writer.cancel()
                 await asyncio.gather(writer, return_exceptions=True)
 
@@ -1820,13 +1901,29 @@ class _QFEXBaseClient:
 
     async def _handle_trade_message(self, raw: str | bytes) -> None:
         if isinstance(raw, bytes):
-            raw = raw.decode("utf-8")
-        msg = json.loads(raw)
+            raw = raw.decode("utf-8", errors="replace")
+        try:
+            msg = json.loads(raw)
+        except ValueError:
+            # an unreadable message is dropped on its own; the session goes on.
+            self.log.warning("trade message is not valid JSON (%d chars) — dropped", len(raw))
+            return
+        if not isinstance(msg, dict):
+            self.log.warning("trade message is not a JSON object — dropped")
+            return
         self.log.debug("trade received: %s", _redact_for_log(msg))
         # Errors envelope
         if "err" in msg:
             await self._handle_trade_error(msg["err"])
             return
+
+        for key in ("balance_response", "position_response", "order_response"):
+            if key in msg and not isinstance(msg[key], dict):
+                self.log.warning("trade message %s is not an object — dropped", key)
+                if key == "balance_response":
+                    # an empty balance (null) is no balance: unknown, never the last state
+                    self._balance_known = False
+                return
 
         if "balance_response" in msg:
             self._update_balance(msg["balance_response"])
@@ -1904,6 +2001,9 @@ class _QFEXBaseClient:
             # expected exactly once per channel per connect, not a shape
             # this client has failed to account for.
             self.log.debug("subscribed: %s", msg["subscribed"])
+            if msg["subscribed"] == "positions":
+                self._positions_subscribed = True
+                self._infer_flat_positions()
             return
 
         # Nothing above matched. This is a real gap worth surfacing loudly:
@@ -1923,13 +2023,23 @@ class _QFEXBaseClient:
         )
 
     def _update_balance(self, br: Dict[str, Any]) -> None:
-        self.balance.deposit = Decimal(str(br.get("deposit", 0)))
-        self.balance.realised_pnl = Decimal(str(br.get("realised_pnl", 0)))
-        self.balance.unrealised_pnl = Decimal(str(br.get("unrealised_pnl", 0)))
-        self.balance.net_funding = Decimal(str(br.get("net_funding", 0)))
-        self.balance.order_margin = Decimal(str(br.get("order_margin", 0)))
-        self.balance.position_margin = Decimal(str(br.get("position_margin", 0)))
-        self.balance.available_balance = Decimal(str(br.get("available_balance", 0)))
+        # all fields or nothing — a missing or non-finite value keeps the
+        # last balance and marks it unknown instead of becoming 0.
+        values = {f: _finite_decimal(br.get(f)) for f in _BALANCE_FIELDS}
+        bad = [f for f, v in values.items() if v is None]
+        if bad:
+            self._balance_known = False
+            self.log.error(
+                "balance_response incomplete (missing/invalid: %s) — keeping the "
+                "last balance, balance UNKNOWN until a complete one arrives",
+                ",".join(bad),
+            )
+            return
+        for f, v in values.items():
+            setattr(self.balance, f, v)
+        self._balance_known = True
+        self.balance_at = time.monotonic()   # when the last complete balance arrived
+        self._infer_flat_positions()
         # Added 2026-11-13: let the strategy record account P&L snapshots (see
         # PerpetualMarketMakingStrategy.on_balance). Optional hook, never fatal.
         hook = getattr(self.strategy, "on_balance", None)
@@ -1940,7 +2050,10 @@ class _QFEXBaseClient:
                 self.log.exception("strategy.on_balance failed")
 
     def _update_position(self, pr: Dict[str, Any]) -> None:
-        sym = pr["symbol"]
+        sym = pr.get("symbol")
+        if not isinstance(sym, str) or not sym:
+            self.log.warning("position_response without a symbol — dropped")
+            return
         if pr.get("position") is None:
             # Every other field below defaults to 0 when absent, but a
             # missing size must not: reading it as 0 would turn an open
@@ -1955,19 +2068,27 @@ class _QFEXBaseClient:
                 pr,
             )
             return
+        self._position_reported.add(sym)   # complete or not, it outranks the inference
+        required = {f: _finite_decimal(pr.get(f)) for f in _POSITION_REQUIRED_FIELDS}
+        bad = [f for f, v in required.items() if v is None]
+        if bad:
+            # keep the last state, but stop trusting it until a complete
+            # position_response arrives (is_position_known / wait_position_known).
+            self._position_unknown.add(sym)
+            self._position_seen.setdefault(sym, asyncio.Event()).clear()
+            self.log.error(
+                "position_response for %s incomplete (missing/invalid: %s) — "
+                "keeping the last state, position UNKNOWN until a complete one "
+                "arrives", sym, ",".join(bad),
+            )
+            return
         ps = self.positions.get(sym, PositionState(symbol=sym))
-        ps.position = Decimal(str(pr.get("position", 0)))
-        ps.margin_alloc = Decimal(str(pr.get("margin_alloc", 0)))
-        ps.realised_pnl = Decimal(str(pr.get("realised_pnl", 0)))
-        ps.unrealised_pnl = Decimal(str(pr.get("unrealised_pnl", 0)))
-        ps.net_funding = Decimal(str(pr.get("net_funding", 0)))
-        ps.open_orders = Decimal(str(pr.get("open_orders", 0)))
-        ps.open_quantity = Decimal(str(pr.get("open_quantity", 0)))
-        ps.leverage = Decimal(str(pr.get("leverage", 0)))
-        ps.initial_margin = Decimal(str(pr.get("initial_margin", 0)))
-        ps.maintenance_margin = Decimal(str(pr.get("maintenance_margin", 0)))
-        ps.average_price = Decimal(str(pr.get("average_price", 0)))
+        for f, v in required.items():
+            setattr(ps, f, v)
+        for f in _POSITION_OPTIONAL_FIELDS:
+            setattr(ps, f, _finite_decimal(pr.get(f)))   # None = unknown, never 0
         self.positions[sym] = ps
+        self._position_unknown.discard(sym)
         self._position_seen.setdefault(sym, asyncio.Event()).set()
 
     async def _handle_trade_error(self, err: Dict[str, Any]) -> None:
@@ -2116,9 +2237,10 @@ class _QFEXBaseClient:
         client_oid = orsp.get("client_order_id") or ""
         symbol = orsp.get("symbol")
         status = orsp.get("status")
-        qty = Decimal(str(orsp.get("quantity", 0)))
-        remaining = Decimal(str(orsp.get("quantity_remaining", qty)))
-        px = Decimal(str(orsp.get("price", 0)))
+        # unknown stays unknown (None), never 0 — see the fill step below.
+        qty = _finite_decimal(orsp.get("quantity"))
+        remaining = _finite_decimal(orsp.get("quantity_remaining"))
+        px = _finite_decimal(orsp.get("price"))
 
         # 0. Late response for a client_order_id we already gave up
         # waiting on — doesn't change how the response is handled below,
@@ -2186,25 +2308,36 @@ class _QFEXBaseClient:
             # the next update diff against it and report the same fill a
             # second time, so the lower value is kept.
             tracked_rem = remaining
-            if prev_rem is not None and tracked_rem > prev_rem:
+            if prev_rem is not None and tracked_rem is not None and tracked_rem > prev_rem:
                 tracked_rem = prev_rem
-            # filled = qty - remaining, so delta fill = last_remaining - remaining
-            filled_qty_delta = last_rem - tracked_rem
+            if tracked_rem is None or last_rem is None:
+                # without a usable remaining (or a known starting quantity)
+                # no fill can be computed — skip, never guess.
+                self.log.warning(
+                    "order_response for order_id=%s status=%s without a usable "
+                    "quantity/quantity_remaining — fill not computed",
+                    order_id, status,
+                )
+                filled_qty_delta = Decimal("0")
+            else:
+                # filled = qty - remaining, so delta fill = last_remaining - remaining
+                filled_qty_delta = last_rem - tracked_rem
             if filled_qty_delta > 0:
                 fill_payload = {
                     "order_response": orsp,
                     "filled_qty_delta": filled_qty_delta,
-                    "filled_notional_delta": filled_qty_delta * px,
+                    "filled_notional_delta": filled_qty_delta * px if px is not None else None,
                     "symbol": symbol,
                     "client_order_id": client_oid,
                     "order_id": order_id,
                 }
                 await self.strategy.on_fill(fill_payload)
-            self._order_last_remaining[order_id] = tracked_rem
-            if (
-                status in _ORDER_DONE_STATUSES or tracked_rem <= 0
-            ) and order_id not in self._order_done_at:
-                self._order_done_at[order_id] = time.monotonic()
+            if tracked_rem is not None:
+                self._order_last_remaining[order_id] = tracked_rem
+                if (
+                    status in _ORDER_DONE_STATUSES or tracked_rem <= 0
+                ) and order_id not in self._order_done_at:
+                    self._order_done_at[order_id] = time.monotonic()
 
         # 1b/1c below are independent of fill-delta tracking above — they
         # key off `status` directly, not off the trackable-status gate,

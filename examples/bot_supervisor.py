@@ -29,6 +29,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import math
 import os
 import signal
 import subprocess
@@ -286,6 +287,9 @@ WEEKLY_TARGET_FROM = dt.datetime(2026, 11, 2, 0, 0)
 #     until the next week.
 # Cost = change in account realised P&L + fees (logs/pnl_ledger.jsonl, written by
 # the bot). It is account-wide, so manual trades on the same account count too.
+# Cost is UNKNOWN (never 0) without a usable snapshot at or before the start of a
+# span or end (an incomplete snapshot is written as unknown, never skipped);
+# unknown cost -> pause, re-checked on every pass (resumes once known).
 # POST_TARGET_TRADING = False restores the old behaviour (pause at the target).
 POST_TARGET_TRADING = True
 PNL_LEDGER = "logs/pnl_ledger.jsonl"
@@ -429,25 +433,45 @@ def cross_time(taker_rows: list[dict], target: float) -> float | None:
     return None
 
 
-def pnl_at(snaps: list[dict], t: float) -> tuple[float, float] | None:
-    """(realised, fees) of the last snapshot at or before t (first one if none)."""
-    if not snaps:
+def _num(v) -> float | None:
+    """float of a ledger value, or None if missing, not a number, NaN or infinite."""
+    if v is None or isinstance(v, bool):
         return None
-    best = snaps[0]
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) else None
+
+
+def pnl_at(snaps: list[dict], t: float) -> tuple[float, float] | None:
+    """(realised, fees) of the last snapshot at or before t; None (unknown) if
+    there is none or it lacks a usable realised/fees — never a fallback."""
+    best = None
     for r in snaps:
         if r["t"] <= t:
             best = r
         else:
             break
-    return float(best.get("realised", 0.0)), float(best.get("fees", 0.0))
+    if best is None:
+        return None
+    realised, fees = _num(best.get("realised")), _num(best.get("fees"))
+    if realised is None or fees is None:
+        return None
+    return realised, fees
 
 
-def cost_between(snaps: list[dict], a: float, b: float) -> float:
-    """Trading cost between epochs a and b: -(change in realised P&L) + change in fees."""
+def cost_between(snaps: list[dict], a: float, b: float) -> float | None:
+    """Trading cost between epochs a and b: -(change in realised P&L) + change in fees;
+    None if either end is unknown."""
     pa, pb = pnl_at(snaps, a), pnl_at(snaps, b)
     if pa is None or pb is None:
-        return 0.0
+        return None
     return -(pb[0] - pa[0]) + (pb[1] - pa[1])
+
+
+def _usd(x: float | None) -> str:
+    return "unknown" if x is None else "$%.2f" % x
 
 
 def next_session_switch(
@@ -600,8 +624,8 @@ class Supervisor:
             if self.taker_done >= target:
                 v, c = self.trail
                 extra = (
-                    ", post-target cost $%.2f of $%.2f, last window $%.2f on $%.0f"
-                    % (self.post_cost, POST_TARGET_BUDGET, c, v)
+                    ", post-target cost %s of $%.2f, last window %s on $%.0f"
+                    % (_usd(self.post_cost), POST_TARGET_BUDGET, _usd(c), v)
                 )
             log.info(
                 "weekly taker $%.0f of $%.0f, pace $%.0f, mode %s%s",
@@ -635,6 +659,8 @@ class Supervisor:
             return "paused", f" (no P&L snapshots in {PNL_LEDGER} — can't check the post-target budget)"
         t_cross = cross_time(self.taker_rows, target) or now_e
         self.post_cost = cost_between(self.pnl_snaps, t_cross, now_e)
+        if self.post_cost is None:
+            return "paused", " (cost since the target unknown: no usable P&L snapshot)"
         if self.post_cost > POST_TARGET_BUDGET:
             return "capped", " (cost since the target $%.2f > $%.2f budget)" % (
                 self.post_cost,
@@ -654,6 +680,10 @@ class Supervisor:
         )
         cost = cost_between(self.pnl_snaps, start, now_e)
         self.trail = (vol, cost)
+        if cost is None:
+            return "paused", " (cost of the last %.1f h unknown: no usable P&L snapshot)" % (
+                (now_e - start) / 3600
+            )
         if vol >= BAD_MIN_VOLUME and cost / vol * 1e4 > BAD_COST_PER_10K:
             self.paused_until = next_session_switch(now_l)
             return (

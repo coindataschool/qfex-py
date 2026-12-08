@@ -163,7 +163,7 @@ def test_helpers():
     assert S.cross_time(rows, 100) == 2 and S.cross_time(rows, 200) is None
     snaps = [{"t": 10, "realised": 1.0, "fees": 0.5}, {"t": 20, "realised": 0.0, "fees": 0.7}]
     assert round(S.cost_between(snaps, 10, 25), 2) == 1.2
-    assert S.cost_between([], 0, 1) == 0.0
+    assert S.cost_between([], 0, 1) is None                # unknown, never 0
 
 
 def test_not_active_before_start_date():
@@ -209,12 +209,12 @@ def test_pnl_ledger_written_on_change_only():
     s.on_balance({"realised_pnl": "1.5", "fees": "0.2", "net_funding": "0"})
     s.on_balance({"realised_pnl": "1.5", "fees": "0.2", "net_funding": "0.01"})   # no change
     s.on_balance({"realised_pnl": "1.4", "fees": "0.25"})
-    s.on_balance({"realised_pnl": "bad"})                                  # never raises
+    s.on_balance({"realised_pnl": "bad"})                  # never raises; written as unknown
     rows = [json.loads(l) for l in open(p)]
-    assert [(r["realised"], r["fees"]) for r in rows] == [(1.5, 0.2), (1.4, 0.25)]
+    assert [(r["realised"], r["fees"]) for r in rows] == [(1.5, 0.2), (1.4, 0.25), (None, None)]
     s.pnl_ledger_file = None
     s.on_balance({"realised_pnl": "9", "fees": "9"})
-    assert len(open(p).readlines()) == 2
+    assert len(open(p).readlines()) == 3
 
 
 

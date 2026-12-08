@@ -67,6 +67,8 @@ class ExampleMaker(TraderStrategy):
 
         if not self.trading_enabled.is_set():
             return
+        if not self.client.is_balance_known():
+            return   # no quotes while the balance is unknown; waits for a later BBO
         if self._placed.is_set():
             return
         if not self.has_two_sided_book(bbo):

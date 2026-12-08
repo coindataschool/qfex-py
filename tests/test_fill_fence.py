@@ -101,13 +101,18 @@ async def test_partial_fills_accumulate_and_keep_order():
     assert not s._fill_fence_active()                        # (bot is in position now, so no quoting anyway)
 
 
-async def test_fence_expires_as_fallback():
+async def test_fence_expiry_is_unknown_until_a_balance_shows_no_position():
+    # expired without a matching position_response the position is unknown, not
+    # flat; only a balance received after the fill with position_margin 0 lifts it
     s, c = setup()
     s.FILL_FENCE_S = 0.05
     await s.on_fill(fill("ask-1", "SELL", 0.01, 0.0))
     assert s._fill_fence_active()
     await asyncio.sleep(0.06)
-    assert not s._fill_fence_active()                        # never confirmed -> normal logic resumes
+    assert s._fill_fence_active()                            # never confirmed -> still unknown
+    c.balance.position_margin = Decimal("0")
+    c.balance_at = time.monotonic()                          # a complete balance after the fill
+    assert not s._fill_fence_active()                        # proof of no position -> normal logic resumes
 
 
 async def test_other_fills_do_not_arm_fence():

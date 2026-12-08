@@ -17,8 +17,28 @@ import logging
 import logging.handlers
 from typing import Optional
 
+from .base_client import _redact_for_log
+
 _FORMAT = "%(asctime)s.%(msecs)03d %(levelname)s %(name)s %(message)s"
 _DATEFMT = "%Y-%m-%d %H:%M:%S"
+
+
+class _RedactFilter(logging.Filter):
+    """Passes the finished text of every record — of any logger, also
+    the websockets library's DEBUG lines with the handshake URL and the
+    auth frame — and its traceback through _redact_for_log, so neither the
+    public key nor the signed auth payload reaches a log."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            record.msg, record.args = _redact_for_log(record.getMessage()), None
+            if record.exc_info and not record.exc_text:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            if record.exc_text:
+                record.exc_text = _redact_for_log(record.exc_text)
+        except Exception:
+            record.msg, record.args = "<log record could not be redacted>", None
+        return True
 
 
 def setup_logging(
@@ -73,6 +93,7 @@ def setup_logging(
     if console:
         console_handler = logging.StreamHandler()
         console_handler.setFormatter(formatter)
+        console_handler.addFilter(_RedactFilter())
         root.addHandler(console_handler)
 
     if log_file is not None:
@@ -80,4 +101,5 @@ def setup_logging(
             log_file, when="midnight", backupCount=backup_days
         )
         file_handler.setFormatter(formatter)
+        file_handler.addFilter(_RedactFilter())
         root.addHandler(file_handler)

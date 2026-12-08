@@ -4,6 +4,7 @@ import hmac
 import json
 import logging
 import random
+import re
 import secrets
 import time
 from decimal import Decimal
@@ -32,7 +33,8 @@ class QFEXTradeError(Exception):
 
     def __init__(self, err: Dict[str, Any]):
         self.err = err
-        super().__init__(err.get("message") or err.get("error_code") or str(err))
+        # the fallback text may be logged — never with an echoed secret in it
+        super().__init__(err.get("message") or err.get("error_code") or str(_redact_for_log(err)))
 
 
 class _TimeBoundedSet:
@@ -273,11 +275,20 @@ _RESTING_ORDER_TYPES = frozenset({"ALO"}) | _STOP_ORDER_TYPES
 # Key names redacted anywhere they appear, at any nesting depth, by
 # _redact_for_log — not just in the one outbound auth-message shape this
 # was originally scoped to. Case-sensitive exact match on the dict key,
-# not a substring search. secret_key/public_key are QFEX API credentials;
+# not a substring search. secret_key/public_key are QFEX API credentials
+# (api_key is the public key as the trade URL carries it);
 # nonce/unix_ts/signature are the derived, signed auth payload described
 # in _build_auth_message.
 _REDACTED_LOG_KEYS = frozenset(
-    {"secret_key", "nonce", "unix_ts", "signature"}
+    {"secret_key", "public_key", "api_key", "nonce", "unix_ts", "signature"}
+)
+# the same names inside TEXT — the URL query (api_key=...) and a JSON
+# or repr rendering of a message ("public_key": "..."), also when the value
+# is cut off (websockets shortens long frames in its DEBUG lines).
+_REDACTED_TEXT = (
+    (re.compile(r"(api_key=)[^&\s'\"]+"), r"\1<redacted>"),
+    (re.compile(r"""(['"](?:%s)['"]\s*:\s*)(?:"[^"]*"?|'[^']*'?|[^,}\s]+)""" % "|".join(sorted(_REDACTED_LOG_KEYS))),
+     r'\1"<redacted>"'),
 )
 
 
@@ -292,10 +303,14 @@ def _redact_for_log(msg: Any) -> Any:
     than something that depends on every call site, and every future
     message shape QFEX might send, getting it right by convention.
 
-    public_key is deliberately NOT redacted — it already appears in
-    plaintext in the connection URL (_trade_url) and is useful for
-    confirming which account a log line belongs to.
+    The public key is redacted too (as public_key, and as api_key in
+    the trade URL), and a str is searched for the same names — see
+    _REDACTED_TEXT. It identifies the account; no log needs it.
     """
+    if isinstance(msg, str):
+        for pattern, repl in _REDACTED_TEXT:
+            msg = pattern.sub(repl, msg)
+        return msg
     if isinstance(msg, dict):
         return {
             key: ("<redacted>" if key in _REDACTED_LOG_KEYS else _redact_for_log(value))
@@ -1686,7 +1701,7 @@ class _QFEXBaseClient:
 
     async def _trade_session(self) -> None:
         url = self._trade_url()
-        self.log.info("connecting trade: %s", url)
+        self.log.info("connecting trade: %s", _redact_for_log(url))   # api_key is the public key
         async with websockets.connect(
             url,
             open_timeout=self.cfg.connect_timeout_s,
@@ -1872,7 +1887,7 @@ class _QFEXBaseClient:
                         "received set_user_leverage ack with no pending "
                         "call for its params (a late answer to an earlier "
                         "call?): %s",
-                        msg,
+                        _redact_for_log(msg),
                     )
                 return
             if incoming_type == "cancel_on_disconnect":
@@ -1952,7 +1967,7 @@ class _QFEXBaseClient:
                 "position_response for %s has no position field — "
                 "ignoring it: %s",
                 sym,
-                pr,
+                _redact_for_log(pr),
             )
             return
         ps = self.positions.get(sym, PositionState(symbol=sym))
@@ -2137,7 +2152,7 @@ class _QFEXBaseClient:
                 self.cfg.order_update_timeout_s,
                 order_id,
                 status,
-                orsp,
+                _redact_for_log(orsp),
             )
             # A late ACK for a resting ALO order is an ORPHAN: the caller
             # (e.g. the strategy's _place_quote) already gave up waiting,

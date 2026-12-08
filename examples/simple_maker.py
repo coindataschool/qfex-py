@@ -14,6 +14,7 @@ from qfex2 import (
     resolve_credentials,
     run_leverage_gate,
 )
+from qfex2.base_client import _redact_for_log
 
 # ----------------------------
 # Example user strategy + CLI
@@ -151,7 +152,7 @@ class ExampleMaker(TraderStrategy):
             # Most commonly REJECTED (crossed the book on entry) — not
             # treated as fatal, just logged, since a real strategy would
             # decide here whether to retry at a different price.
-            self.client.log.warning("%s not resting: status=%s resp=%s", label, status, orsp)
+            self.client.log.warning("%s not resting: status=%s resp=%s", label, status, _redact_for_log(orsp))
 
     async def on_trade(self, trade_msg: Dict[str, Any]) -> None:
         # Example: ignore public trade prints.

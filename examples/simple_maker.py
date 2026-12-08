@@ -1,4 +1,5 @@
 import asyncio
+import sys
 import signal
 import argparse
 from decimal import Decimal
@@ -13,6 +14,7 @@ from qfex2 import (
     setup_logging,
     resolve_credentials,
     run_leverage_gate,
+    LEVERAGE_NOT_CONFIRMED_RC,
 )
 
 # ----------------------------
@@ -304,19 +306,22 @@ async def main() -> None:
     # then let on_bbo do its thing" ordering in source code does NOT
     # guarantee that ordering at runtime. strat.trading_enabled is what
     # actually enforces it; on_bbo checks it before placing anything, and
-    # run_leverage_gate only sets it after the leverage call has resolved
-    # one way or another.
+    # run_leverage_gate only sets it once the exchange reports the
+    # requested leverage.
     async with client:
         await client.wait_trade_ready(timeout=cfg.connect_timeout_s)
-        await run_leverage_gate(
+        if not await run_leverage_gate(
             client,
             args.symbol,
             args.leverage,
             strat.trading_enabled,
             connect_timeout_s=cfg.connect_timeout_s,
-        )
+        ):
+            # leverage not confirmed: place nothing, exit non-zero
+            client.stop()
+            return LEVERAGE_NOT_CONFIRMED_RC
         await client.wait_stopped()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))

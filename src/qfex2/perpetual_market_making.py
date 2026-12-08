@@ -453,6 +453,10 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
         # In the default pause mode this is never set; see _pause_reason
         # below for that mode's state.
         self._price_feed_circuit_breaker_tripped = False
+        # True while the exchange has not confirmed the requested leverage
+        # (see cli_helpers.check_leverage_lock): no new quotes, resting
+        # quotes are pulled, an open position keeps its exits.
+        self.leverage_locked = False
 
         # --- Pause-mode state (cfg.breaker_hard_stop=False, the default) ---
         # Which cause put quoting on hold ("mark_price",
@@ -1017,10 +1021,11 @@ class PerpetualMarketMakingStrategy(TraderStrategy):
             # the OTHER side just filled fully and closed us out), cancel
             # the leftover leg. QFEX does not do this for you.
             await self._cancel_stop_orders_if_any()
-            if paused or self.draining:
-                # Circuit breaker active (or cooling down): pull any
-                # resting quotes and do not place new ones. Runs every
-                # paused tick; a no-op once nothing is resting.
+            if paused or self.draining or self.leverage_locked:
+                # Circuit breaker active (or cooling down), draining, or the
+                # leverage not confirmed: pull any resting quotes and do not
+                # place new ones. Runs every such tick; a no-op once nothing
+                # is resting.
                 await self._cancel_quotes_if_any()
                 return
             await self._quote(bbo)

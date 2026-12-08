@@ -11,9 +11,9 @@ from qfex2 import (
     QFEXTradeError,
     QFEXTraderClient,
     resolve_credentials,
-    run_leverage_gate,
     setup_logging,
 )
+from qfex2.cli_helpers import check_leverage_lock, heal_leverage_lock
 from qfex2.perpetual_market_making import (
     PerpetualMarketMakingConfig,
     PerpetualMarketMakingStrategy,
@@ -193,6 +193,15 @@ async def main() -> None:
         help="leverage to set for the symbol before quoting starts "
         "(default: 5). Must be a whole number — see set_user_leverage()'s "
         "docstring.",
+    )
+    parser.add_argument(
+        "--leverage-retry-s",
+        type=float,
+        default=60.0,
+        help="while the exchange has not confirmed --leverage, the bot places "
+        "no quotes and checks (and sets) the leverage again every this many "
+        "seconds (default %(default)s); the first confirmation lifts the lock "
+        "and removes logs/leverage_failed.flag",
     )
     parser.add_argument(
         "--public-key",
@@ -463,14 +472,34 @@ async def main() -> None:
             client.stop()
             return
 
-        await run_leverage_gate(
-            client,
-            args.symbol,
-            args.leverage,
-            strat.trading_enabled,
-            connect_timeout_s=cfg.connect_timeout_s,
-        )
+        # Leverage lock: until the exchange confirms --leverage no new
+        # quotes; an open position keeps its exits. It heals itself — the
+        # leverage is checked (and set) again every --leverage-retry-s, and
+        # the first confirmation lifts it. A lock file left by a previous
+        # run lifts the same way (check_leverage_lock).
+        if not await check_leverage_lock(
+            client, args.symbol, args.leverage, connect_timeout_s=cfg.connect_timeout_s,
+        ):
+            strat.leverage_locked = True
+            client.log.error(
+                "leverage for %s not confirmed at %sx — no quotes (an open position "
+                "keeps its exits); checking again every %.0f s",
+                args.symbol, args.leverage, args.leverage_retry_s,
+            )
+
+            def _lifted() -> None:
+                strat.leverage_locked = False
+
+            heal_task = asyncio.create_task(heal_leverage_lock(
+                client, args.symbol, args.leverage, cfg.connect_timeout_s,
+                args.leverage_retry_s, _lifted,
+            ))
+        else:
+            heal_task = None
+        strat.trading_enabled.set()
         await client.wait_stopped()
+        if heal_task is not None:
+            heal_task.cancel()
 
 
 if __name__ == "__main__":

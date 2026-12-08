@@ -50,20 +50,20 @@ async def test_market_invalid_quantity_resolves_immediately():
 
 async def test_no_second_close_before_position_update():
     s, c = setup("FILLED")
-    await s._tick(TP_BBO)
-    await s._tick(TP_BBO)                    # position_response not yet arrived
-    await s._tick(TP_BBO)
+    await s._tick(TP_BBO); await s._wait_work()
+    await s._tick(TP_BBO); await s._wait_work()                    # position_response not yet arrived
+    await s._tick(TP_BBO); await s._wait_work()
     assert len(c.markets) == 1, c.markets
     assert s.stops_placed == []
     c.positions[SYM].position = Decimal("0")  # exchange confirms flat
-    await s._tick(TP_BBO)
+    await s._tick(TP_BBO); await s._wait_work()
     assert len(c.markets) == 1 and s._exit_guard_pos is None
 
 
 async def test_invalid_quantity_means_already_closed():
     s, c = setup("INVALID_QUANTITY")
-    await s._tick(TP_BBO)
-    await s._tick(TP_BBO)
+    await s._tick(TP_BBO); await s._wait_work()
+    await s._tick(TP_BBO); await s._wait_work()
     assert len(c.markets) == 1, c.markets     # no retry storm
     assert s.stops_placed == []               # no stops for a position that is gone
 
@@ -71,23 +71,23 @@ async def test_invalid_quantity_means_already_closed():
 async def test_guard_expires_as_fallback():
     s, c = setup("FILLED")
     s.EXIT_GUARD_S = 0.0
-    await s._tick(TP_BBO)
-    await s._tick(TP_BBO)                     # guard expired, position still shows 0.01 -> retry allowed
+    await s._tick(TP_BBO); await s._wait_work()
+    await s._tick(TP_BBO); await s._wait_work()                     # guard expired, position still shows 0.01 -> retry allowed
     assert len(c.markets) == 2, c.markets
 
 
 async def test_position_change_disarms_guard():
     s, c = setup("FILLED", pos="0.01")
-    await s._tick(TP_BBO)
+    await s._tick(TP_BBO); await s._wait_work()
     c.positions[SYM].position = Decimal("0.004")  # different size -> guard off, manage normally
-    await s._tick(TP_BBO)
+    await s._tick(TP_BBO); await s._wait_work()
     assert len(c.markets) == 2, c.markets
 
 
 async def test_no_trigger_no_close():
     s, c = setup("FILLED")
     quiet = BBO(symbol=SYM, bid_px=Decimal("4000.1"), bid_qty=Decimal("1"), ask_px=Decimal("4000.2"), ask_qty=Decimal("1"))
-    await s._tick(quiet)
+    await s._tick(quiet); await s._wait_work()
     assert c.markets == [] and len(s.stops_placed) == 1
 
 

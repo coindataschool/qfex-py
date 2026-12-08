@@ -54,39 +54,39 @@ AVG = Decimal("7656.9")
 async def test_replay_2051_sl_resized_after_tp_placed():
     tp_blocked = [True]
     s, c = setup(tp_blocked)
-    await s._manage_position(B, Decimal("0.014"), AVG)       # first piece filled
+    await s._manage_position(B, Decimal("0.014"), AVG); await s._wait_work()       # first piece filled
     assert live_qty(c, "SL") == Decimal("0.014") and live_qty(c, "TP") is None
-    await s._manage_position(B, Decimal("0.07"), AVG)        # second piece; TP still blocked
+    await s._manage_position(B, Decimal("0.07"), AVG); await s._wait_work()        # second piece; TP still blocked
     assert live_qty(c, "SL") == Decimal("0.07"), c.placed     # old code: stayed 0.014 here
     tp_blocked[0] = False
-    await s._manage_position(B, Decimal("0.07"), AVG)        # TP now placeable
+    await s._manage_position(B, Decimal("0.07"), AVG); await s._wait_work()        # TP now placeable
     assert live_qty(c, "SL") == Decimal("0.07") and live_qty(c, "TP") == Decimal("0.07"), c.placed
     n = len(c.placed)
-    await s._manage_position(B, Decimal("0.07"), AVG)        # nothing changed -> no churn
+    await s._manage_position(B, Decimal("0.07"), AVG); await s._wait_work()        # nothing changed -> no churn
     assert len(c.placed) == n and live_qty(c, "SL") == Decimal("0.07")
 
 
 async def test_both_legs_resting_partial_fill_still_renews():
     s, c = setup([False])
-    await s._manage_position(B, Decimal("0.014"), AVG)
+    await s._manage_position(B, Decimal("0.014"), AVG); await s._wait_work()
     assert live_qty(c, "SL") == live_qty(c, "TP") == Decimal("0.014")
-    await s._manage_position(B, Decimal("0.07"), AVG)
+    await s._manage_position(B, Decimal("0.07"), AVG); await s._wait_work()
     assert live_qty(c, "SL") == live_qty(c, "TP") == Decimal("0.07"), c.placed
     assert len(c.cancelled) == 2
 
 
 async def test_avg_price_change_renews_single_resting_leg():
     s, c = setup([True])
-    await s._manage_position(B, Decimal("0.07"), AVG)
+    await s._manage_position(B, Decimal("0.07"), AVG); await s._wait_work()
     first = [oid for (l, q, oid) in c.placed if l == "SL"][0]
-    await s._manage_position(B, Decimal("0.07"), Decimal("7656.5"))   # same qty, new average price
+    await s._manage_position(B, Decimal("0.07"), Decimal("7656.5")); await s._wait_work()   # same qty, new average price
     assert first in c.cancelled and live_qty(c, "SL") == Decimal("0.07")
 
 
 async def test_unchanged_position_places_nothing_new():
     s, c = setup([False])
     for _ in range(5):
-        await s._manage_position(B, Decimal("0.07"), AVG)
+        await s._manage_position(B, Decimal("0.07"), AVG); await s._wait_work()
     assert len(c.placed) == 2 and c.cancelled == []
 
 
@@ -95,7 +95,7 @@ async def test_no_trigger_log_file():
     # 2026-11-28: perpetual_maker.py passes trigger_log_file=None -> no file, stop legs still placed
     s, c = setup([False])
     s.trigger_logger = None
-    await s._manage_position(B, Decimal("0.07"), AVG)
+    await s._manage_position(B, Decimal("0.07"), AVG); await s._wait_work()
     assert live_qty(c, "SL") == live_qty(c, "TP") == Decimal("0.07"), c.placed
     from qfex2.perpetual_market_making import PerpetualMarketMakingStrategy
     s2 = PerpetualMarketMakingStrategy(c, "GOLD-USD", s.cfg)          # no trigger_log_file at all

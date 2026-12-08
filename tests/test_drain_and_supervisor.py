@@ -37,7 +37,7 @@ async def test_draining_strategy_does_not_quote():
     async def q(bbo): s.quoted = True
     s._quote = q
     s.draining = True
-    await s._tick(FLAT_BBO)
+    await s._tick(FLAT_BBO); await s._wait_work()
     assert not s.quoted and s.cancelled
 
 

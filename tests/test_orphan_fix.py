@@ -82,8 +82,11 @@ async def test_orphan_cancel_rejected_no_retry():
 
 def make_strategy(tmp="/tmp/trig_test.jsonl"):
     c = make_client()
+    # native take-profit here (the default), as these tests were written;
+    # test_take_profit_maker.py covers the maker exit.
     cfg = PerpetualMarketMakingConfig(order_amount=Decimal("0.01"), bid_spread=Decimal("0.0003"),
-                                      ask_spread=Decimal("0.0003"))
+                                      ask_spread=Decimal("0.0003"),
+                                      take_profit_maker=False, exit_join_best=False)   # tested in test_exit_join_best.py
     s = PerpetualMarketMakingStrategy(c, "GOLD-USD", cfg, trigger_log_file=tmp)
     c.strategy = s
     c._trade_ready.set()   # tests run as if the trade session is up

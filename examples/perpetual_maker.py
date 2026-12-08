@@ -1,11 +1,13 @@
 import argparse
 import asyncio
+import sys
 import os
 import signal
 from datetime import datetime
 from decimal import Decimal
 from typing import Optional
 
+from qfex2.cli_helpers import decimal_arg
 from qfex2 import (
     QFEXConfig,
     QFEXTradeError,
@@ -28,6 +30,60 @@ from qfex2.perpetual_market_making import (
 # Unlike a one-shot script that places once and never reprices, this runs
 # indefinitely: quoting while flat, managing stop-loss/take-profit exits
 # once a position opens.
+
+
+def make_stop_signal_handler(client, symbol, start_drain, cleanup_and_stop):
+    """
+    Handler for SIGINT/SIGTERM. With an open (or unknown) position the
+    first signal goes the drain way — no new quotes, the stop-loss and
+    take-profit stay in place until the position is flat, then the bot
+    exits. A second signal stops at once (cancels everything, with the
+    usual warning that a position may still be open). Flat, the first
+    signal stops at once, as before.
+    """
+    signals = []
+
+    def on_signal() -> None:
+        signals.append(1)
+        # a filled quote whose position_response is still out (fill fence)
+        # is an open position too
+        fenced = getattr(getattr(client, "strategy", None), "_fill_fence_active", lambda: False)()
+        open_position = (not client.is_position_known(symbol)
+                         or client.get_position(symbol).position != 0 or fenced)
+        if len(signals) == 1 and open_position:
+            client.log.warning(
+                "stop signal with an open position on %s: draining — no new "
+                "quotes, stop-loss/take-profit stay until flat, then exit. "
+                "Send the signal again to stop immediately.", symbol,
+            )
+            start_drain()
+            return
+        if len(signals) > 1:
+            client.log.warning("second stop signal: stopping immediately")
+        asyncio.create_task(cleanup_and_stop())
+
+    def on_drain_signal() -> None:
+        # the supervisor's SIGUSR1 counts as the first stop signal,
+        # so the next SIGINT/SIGTERM stops at once
+        signals.append(1)
+        start_drain()
+
+    on_signal.on_drain_signal = on_drain_signal
+    return on_signal
+
+
+def install_stop_signals(loop, client, symbol, start_drain, cleanup_and_stop) -> None:
+    """SIGUSR1 = drain (the supervisor's stop); SIGINT/SIGTERM as in
+    make_stop_signal_handler. All three share one signal count."""
+    on_stop_signal = make_stop_signal_handler(client, symbol, start_drain, cleanup_and_stop)
+    for sig, fn in ((getattr(signal, "SIGUSR1", None), on_stop_signal.on_drain_signal),
+                    (signal.SIGINT, on_stop_signal), (signal.SIGTERM, on_stop_signal)):
+        if sig is None:
+            continue
+        try:
+            loop.add_signal_handler(sig, fn)
+        except (NotImplementedError, AttributeError):
+            pass
 
 
 def decimal_or_none(value: str) -> Optional[Decimal]:
@@ -53,7 +109,7 @@ def decimal_or_none(value: str) -> Optional[Decimal]:
     return parsed
 
 
-async def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser("qfex-perpetual-maker")
     parser.add_argument(
         "--is-prod",
@@ -68,13 +124,13 @@ async def main() -> None:
     parser.add_argument(
         "--order-amount",
         required=True,
-        type=Decimal,
+        type=decimal_arg,
         help="order size for both the resting bid and resting ask, and for "
         "the resulting stop-loss/take-profit exit orders",
     )
     parser.add_argument(
         "--bid-spread",
-        type=Decimal,
+        type=decimal_arg,
         default=Decimal("0.001"),
         help="fraction below the reference (mid) price to place the bid "
         "(default 0.001 = 0.1%%) — see --underlier-weight "
@@ -82,7 +138,7 @@ async def main() -> None:
     )
     parser.add_argument(
         "--ask-spread",
-        type=Decimal,
+        type=decimal_arg,
         default=Decimal("0.001"),
         help="fraction above the reference (mid) price to place the ask "
         "(default 0.001 = 0.1%%) — see --underlier-weight "
@@ -90,7 +146,7 @@ async def main() -> None:
     )
     parser.add_argument(
         "--underlier-weight",
-        type=Decimal,
+        type=decimal_arg,
         default=Decimal("0.8"),
         help="weight on underlier price in the quoting reference price: "
         "mid = underlier_weight*underlier_price + "
@@ -103,7 +159,7 @@ async def main() -> None:
     )
     parser.add_argument(
         "--order-refresh-tolerance",
-        type=Decimal,
+        type=decimal_arg,
         default=Decimal("0.0002"),
         help="fraction the desired quote price must move, relative to the "
         "currently-resting price, before cancel+replace fires (default "
@@ -112,29 +168,51 @@ async def main() -> None:
     )
     parser.add_argument(
         "--price-ceiling",
-        type=Decimal,
+        type=decimal_arg,
         default=None,
         help="if set, never place a bid above this price (default: no ceiling)",
     )
     parser.add_argument(
         "--price-floor",
-        type=Decimal,
+        type=decimal_arg,
         default=None,
         help="if set, never place an ask below this price (default: no floor)",
     )
     parser.add_argument(
         "--stop-loss-spread",
-        type=Decimal,
+        type=decimal_arg,
         default=Decimal("0.01"),
         help="fraction beyond entry price, in the adverse direction, to "
         "trigger the stop-loss exit (default 0.01 = 1%%)",
     )
     parser.add_argument(
         "--take-profit-spread",
-        type=Decimal,
+        type=decimal_arg,
         default=Decimal("0.01"),
         help="fraction beyond entry price, in the favorable direction, to "
         "trigger the take-profit exit (default 0.01 = 1%%)",
+    )
+    parser.add_argument(
+        "--take-profit-maker",
+        action="store_true",
+        help="opt-in: take-profit as a resting reduce_only ALO order at the "
+        "take-profit price (a maker exit) instead of the native TAKE_PROFIT "
+        "stop and the BBO MARKET close. Off by default: without this flag the "
+        "take-profit exit is the native stop plus BBO close, as before. The "
+        "stop-loss is the same either way. See "
+        "PerpetualMarketMakingStrategy._manage_tp_alo.",
+    )
+    parser.add_argument(
+        "--exit-join-best",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="with --take-profit-maker: if the take-profit price is already "
+        "crossed before the exit order rests, exit with a reduce_only ALO "
+        "order at the best price of the own side (SELL at the best ask, BUY "
+        "at the best bid) while that is on the profit side of the entry, "
+        "instead of a MARKET close; the stop-loss MARKET close never "
+        "waits for that order's cancel (default: on). --no-exit-join-best restores the "
+        "MARKET close. See PerpetualMarketMakingStrategy._exit_join.",
     )
     parser.add_argument(
         "--bbo-stop-loss-confirm-streak",
@@ -178,7 +256,7 @@ async def main() -> None:
     )
     parser.add_argument(
         "--quote-resume-spread",
-        type=Decimal,
+        type=decimal_arg,
         default=Decimal("0.0012"),
         help="the spread gate clears the first tick the spread is back "
         "strictly below this (default %(default)s). Must be "
@@ -220,6 +298,33 @@ async def main() -> None:
         "otherwise makes it easy to mix up which lines belong to which "
         "run.",
     )
+    return parser
+
+
+def strategy_config_from_args(args: argparse.Namespace) -> PerpetualMarketMakingConfig:
+    """The strategy config for parsed arguments. Raises ValueError if a resume
+    threshold is not below its pause threshold (__post_init__)."""
+    return PerpetualMarketMakingConfig(
+        order_amount=args.order_amount,
+        bid_spread=args.bid_spread,
+        ask_spread=args.ask_spread,
+        mid_price_underlier_weight=args.underlier_weight,
+        order_refresh_tolerance=args.order_refresh_tolerance,
+        price_ceiling=args.price_ceiling,
+        price_floor=args.price_floor,
+        stop_loss_spread=args.stop_loss_spread,
+        take_profit_spread=args.take_profit_spread,
+        take_profit_maker=args.take_profit_maker,
+        exit_join_best=args.exit_join_best,
+        bbo_stop_loss_confirm_streak=args.bbo_stop_loss_confirm_streak,
+        quote_pause_spread=args.quote_pause_spread,
+        quote_pause_spread_bad_ticks=args.quote_pause_spread_bad_ticks,
+        quote_resume_spread=args.quote_resume_spread,
+    )
+
+
+async def main() -> None:
+    parser = build_parser()
     args = parser.parse_args()
 
     # 0 (or negative) would make the gate trip on every tick, since
@@ -257,25 +362,11 @@ async def main() -> None:
         secret_key=secret_key,
     )
 
-    # PerpetualMarketMakingConfig.__post_init__ raises ValueError if
-    # quote_resume_spread >= quote_pause_spread; surface that as a normal
-    # usage error rather than a traceback.
+    # PerpetualMarketMakingConfig.__post_init__ raises ValueError if a
+    # resume threshold is not below its pause threshold (spread gate, mark
+    # gate); surface that as a normal usage error rather than a traceback.
     try:
-        strategy_cfg = PerpetualMarketMakingConfig(
-            order_amount=args.order_amount,
-            bid_spread=args.bid_spread,
-            ask_spread=args.ask_spread,
-            mid_price_underlier_weight=args.underlier_weight,
-            order_refresh_tolerance=args.order_refresh_tolerance,
-            price_ceiling=args.price_ceiling,
-            price_floor=args.price_floor,
-            stop_loss_spread=args.stop_loss_spread,
-            take_profit_spread=args.take_profit_spread,
-            bbo_stop_loss_confirm_streak=args.bbo_stop_loss_confirm_streak,
-            quote_pause_spread=args.quote_pause_spread,
-            quote_pause_spread_bad_ticks=args.quote_pause_spread_bad_ticks,
-            quote_resume_spread=args.quote_resume_spread,
-        )
+        strategy_cfg = strategy_config_from_args(args)
     except ValueError as e:
         parser.error(str(e))
 
@@ -299,24 +390,19 @@ async def main() -> None:
     # at once, see PerpetualMarketMakingStrategy's state machine), since
     # leftover orders also block set_user_leverage() on the next run.
     #
-    # IMPORTANT: this does NOT close an open position. If you're holding
-    # one when you Ctrl+C, cancelling its stop-loss/take-profit orders
-    # leaves it with no exit orders resting until you restart or place
-    # one manually. Deliberate — this script doesn't silently flatten
-    # your position on a routine restart. Exit explicitly (e.g. a manual
-    # send_stop_loss/send_market call) before sending SIGINT/SIGTERM if
-    # that's what you want.
+    # With an open position, the first Ctrl+C/SIGTERM does NOT get here:
+    # it drains instead (make_stop_signal_handler), so the position keeps
+    # its stop-loss/take-profit until it is flat. This runs for a flat
+    # bot, after the drain, or on a SECOND signal — that one cancels the
+    # stop-loss/take-profit of a still-open position, leaving it without
+    # exit orders until you restart or place one manually.
     async def _cleanup_and_stop() -> None:
-        # BID/ASK are regular ALO orders (cancel_order()); STOP_LOSS/
-        # TAKE_PROFIT are stop orders in a separate QFEX registry
-        # (cancel_stop_order()) — using cancel_order() for a stop order's
-        # id gets NO_SUCH_ORDER without actually cancelling it.
-        for label, order_id in (
-            ("BID", strat.bid_order_id),
-            ("ASK", strat.ask_order_id),
-        ):
-            if order_id is None:
-                continue
+        # BID/ASK and the maker take-profit (TAKE_PROFIT_ALO) are
+        # regular ALO orders (cancel_order()); STOP_LOSS/TAKE_PROFIT are
+        # stop orders in a separate QFEX registry (cancel_stop_order()) —
+        # using cancel_order() for a stop order's id gets NO_SUCH_ORDER
+        # without actually cancelling it.
+        for label, order_id in strat.resting_alo_orders():
             try:
                 result = await client.cancel_order(order_id, args.symbol)
                 client.log.info(
@@ -413,8 +499,10 @@ async def main() -> None:
         client.stop()
 
     # SIGUSR1 = drain: stop quoting, finish any open position, exit once
-    # flat (used by examples/bot_supervisor.py). SIGINT/SIGTERM keep their
-    # old meaning (cancel everything and exit immediately).
+    # flat (used by examples/bot_supervisor.py). SIGINT/SIGTERM: drain too
+    # while a position is open, a second one cancels everything and exits
+    # immediately; flat, they cancel everything and exit at once.
+    # SIGUSR1 counts as the first of these signals.
     drain_tasks: list = []
 
     def _start_drain() -> None:
@@ -424,18 +512,7 @@ async def main() -> None:
             drain_until_flat(client, strat, args.symbol, _cleanup_and_stop)
         ))
 
-    loop = asyncio.get_running_loop()
-    try:
-        loop.add_signal_handler(signal.SIGUSR1, _start_drain)
-    except (NotImplementedError, AttributeError):
-        pass
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(
-                sig, lambda: asyncio.create_task(_cleanup_and_stop())
-            )
-        except NotImplementedError:
-            pass
+    install_stop_signals(asyncio.get_running_loop(), client, args.symbol, _start_drain, _cleanup_and_stop)
 
     # Leverage gate: trading_enabled must only be set AFTER
     # set_user_leverage() has resolved, not just after entering the
@@ -471,7 +548,9 @@ async def main() -> None:
             connect_timeout_s=cfg.connect_timeout_s,
         )
         await client.wait_stopped()
-
+        if strat.exit_code is not None:
+            return strat.exit_code   # e.g. a counter position that could not be closed
+        return 0
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))

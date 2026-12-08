@@ -51,7 +51,7 @@ async def check_replaced(outcome):
     await s.on_trade_reconnected()
     assert c.stop_cancels == ["old-SL", "old-TP"], c.stop_cancels
     assert s.stop_loss_order_id is None and s.take_profit_order_id is None
-    await s._tick(QUIET)                                   # position still open -> re-place both
+    await s._tick(QUIET); await s._wait_work()                                   # position still open -> re-place both
     assert sorted(l for l, _ in c.placed) == ["SL", "TP"], c.placed
     assert s.stop_loss_order_id == "new-SL" and s.take_profit_order_id == "new-TP"
 
@@ -64,15 +64,21 @@ async def test_live_stops_are_cancelled_then_replaced():
     await check_replaced("CANCELLED")
 
 
-async def test_servererror_counts_as_gone():
-    await check_replaced("servererror")                    # QFEX's ServerError still cancels
+async def test_servererror_keeps_tracking():
+    # a ServerError does not confirm the cancel — the stops may still rest, so they
+    # stay tracked and nothing is re-placed (was: treated as gone, then re-placed)
+    s, c = await make(cancel_outcome="servererror")
+    await s.on_trade_reconnected()
+    assert s.stop_loss_order_id == "old-SL" and s.take_profit_order_id == "old-TP"
+    await s._tick(QUIET); await s._wait_work()
+    assert c.placed == []
 
 
 async def test_timeout_keeps_tracking_and_does_not_duplicate():
     s, c = await make(cancel_outcome="timeout")
     await s.on_trade_reconnected()
     assert s.stop_loss_order_id == "old-SL" and s.take_profit_order_id == "old-TP"
-    await s._tick(QUIET)
+    await s._tick(QUIET); await s._wait_work()
     assert c.placed == []
 
 
@@ -107,15 +113,19 @@ async def test_hook_only_fires_from_second_session():
     assert fired == [1]
 
 
-async def test_hook_waits_for_running_tick():
+async def test_hook_waits_for_running_order_work():
+    # the re-check runs as the order work, after the work already running
+    # (it no longer holds the tick lock, so no stop-loss tick is skipped meanwhile)
     s, c = await make(cancel_outcome="NO_SUCH_ORDER")
     order = []
-    async with s._reentrant_lock:
-        t = asyncio.create_task(s.on_trade_reconnected())
-        await asyncio.sleep(0.05)
-        order.append(("tick_done", list(c.stop_cancels)))
+    release = asyncio.Event()
+    assert s._start_work(release.wait)
+    t = asyncio.create_task(s.on_trade_reconnected())
+    await asyncio.sleep(0.05)
+    order.append(("work_done", list(c.stop_cancels)))
+    release.set()
     await t
-    assert order == [("tick_done", [])] and c.stop_cancels == ["old-SL", "old-TP"]
+    assert order == [("work_done", [])] and c.stop_cancels == ["old-SL", "old-TP"]
 
 
 if __name__ == "__main__":

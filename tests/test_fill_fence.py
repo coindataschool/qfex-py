@@ -25,7 +25,7 @@ def setup(cancel_status="CANCELLED"):
     s._quantize_to_tick = lambda p, sym, round_up: p
     s.placed, s.cancelled = [], []
     n = [0]
-    async def fake_alo(symbol, side, quantity, price):
+    async def fake_alo(symbol, side, quantity, price, client_order_id=None):
         n[0] += 1
         s.placed.append((side, price))
         return {"final_order_response": {"status": "ACK", "order_id": f"new-{n[0]}", "price": float(price),

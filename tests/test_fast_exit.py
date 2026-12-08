@@ -76,7 +76,7 @@ async def test_exit_not_blocked_by_slow_quote_cancels():
     # replay of 19:30: quote cancels take 3 s; price already through the stop
     s, c = await make(cancel_delay=3.0, streak=5)
     s.bid_order_id = "b"; s.ask_order_id = "a"
-    await s._tick(bbo(3990, 3991))                           # stop at 3996.8; no exchange stop yet
+    await s._tick(bbo(3990, 3991)); await s._wait_work()                           # stop at 3996.8; no exchange stop yet
     m = t_of(c, "market")
     assert m and m[0] < 0.2, c.events                         # closed at once, not after 6 s of cancels
     await asyncio.sleep(3.2)                                  # background cancels still complete
@@ -98,25 +98,25 @@ async def test_streak_kept_when_exchange_stop_is_resting():
     # what an ACK records per leg (2026-10-27); without it the legs look stale and get renewed
     s._stop_leg_placed_for = {"stop_loss_order_id": (Decimal("0.01"), Decimal("4000")),
                               "take_profit_order_id": (Decimal("0.01"), Decimal("4000"))}
-    await s._tick(bbo(3995, 3996))
+    await s._tick(bbo(3995, 3996)); await s._wait_work()
     assert t_of(c, "market") == []                            # wick filter still applies
     for _ in range(4):
-        await s._tick(bbo(3995, 3996))
+        await s._tick(bbo(3995, 3996)); await s._wait_work()
     assert len(t_of(c, "market")) == 1                        # fires on the 5th crossing tick
 
 
 async def test_no_streak_when_exchange_stop_rejected():
     s, c = await make(streak=5, stop_status="INVALID_PRICE")
-    await s._tick(bbo(4000, 4000.5))                          # not crossed: places stops, SL rejected
+    await s._tick(bbo(4000, 4000.5)); await s._wait_work()                          # not crossed: places stops, SL rejected
     assert s.stop_loss_order_id is None and s.take_profit_order_id == "TP-id"
-    await s._tick(bbo(3995, 3996))                            # first crossing tick
+    await s._tick(bbo(3995, 3996)); await s._wait_work()                            # first crossing tick
     assert len(t_of(c, "market")) == 1, c.events
 
 
 async def test_stop_legs_placed_concurrently():
     s, c = await make(stop_delay=0.4)
     t = time.monotonic()
-    await s._tick(bbo(4000, 4000.5))
+    await s._tick(bbo(4000, 4000.5)); await s._wait_work()
     assert time.monotonic() - t < 0.6, time.monotonic() - t   # 0.4 s, not 0.8 s
     assert s.stop_loss_order_id == "SL-id" and s.take_profit_order_id == "TP-id"
 
@@ -129,7 +129,7 @@ async def test_flat_waits_for_background_cancel_before_quoting():
     quoted = []
     async def q(b): quoted.append((s.bid_order_id, s.ask_order_id))
     s._quote = q
-    await s._tick(bbo(4000, 4000.5))
+    await s._tick(bbo(4000, 4000.5)); await s._wait_work()
     assert quoted == [(None, None)], quoted                   # quoting only after the cancels finished
 
 

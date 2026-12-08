@@ -4,6 +4,7 @@ import argparse
 from decimal import Decimal
 from typing import Dict, Any
 
+from qfex2.cli_helpers import decimal_arg
 from qfex2 import (
     QFEXTraderClient,
     QFEXConfig,
@@ -86,13 +87,13 @@ async def main() -> None:
     )
     parser.add_argument(
         "--price",
-        type=Decimal,
+        type=decimal_arg,
         default=None,
         help="limit price for the IOC order (required if --side is given)",
     )
     parser.add_argument(
         "--quantity",
-        type=Decimal,
+        type=decimal_arg,
         default=None,
         help="order size for the IOC order (required if --side is given)",
     )

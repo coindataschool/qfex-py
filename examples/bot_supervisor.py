@@ -12,7 +12,9 @@ How a switch works:
   3. start the next bot.
 A bot that dies on its own is restarted after RESTART_DELAY_S (at most
 MAX_RESTARTS_PER_HOUR times per hour, then the supervisor stops trying and
-raises a macOS notification).
+raises a macOS notification). A bot that exits with 5 (a counter position it
+could not close) halts the supervisor: no bot starts until the supervisor itself
+is restarted.
 
 Run from the repo root (the folder that contains src/ and examples/):
     caffeinate -i .venv/bin/python examples/bot_supervisor.py
@@ -499,6 +501,12 @@ def notify(msg: str) -> None:
         pass
 
 
+# exit code of perpetual_maker.py when a counter position could not be closed
+# (qfex2.perpetual_market_making.COUNTER_POSITION_RC; kept here so this script
+# needs no qfex2 import); a restart would manage it like a normal position
+COUNTER_POSITION_RC = 5
+
+
 class Supervisor:
     def __init__(self) -> None:
         self.proc: subprocess.Popen | None = None
@@ -508,6 +516,9 @@ class Supervisor:
         self.stopping = False
         self.restarts: list[float] = []
         self.gave_up_on: str | None = None
+        # set by exit 5 (counter position not closed); lifted only by
+        # restarting the supervisor, never by the schedule or a pause
+        self.halted = False
         self.mode = "normal"  # weekly target: normal / boost / capped
         self.mode_since = 0.0
         self.taker_done = 0.0
@@ -681,7 +692,13 @@ class Supervisor:
         # 1. reap a finished process
         if self.proc and self.proc.poll() is not None:
             rc = self.proc.returncode
-            if self.draining:
+            if rc == COUNTER_POSITION_RC:
+                self.halted = True
+                log.error("%s exited: counter position not closed (rc=%s) — starting no bot "
+                          "until the supervisor is restarted", self.name, rc)
+                notify(f"{self.name} stopped: a counter position could not be closed — close it by "
+                       "hand; no bot starts until the supervisor is restarted.")
+            elif self.draining:
                 log.info("%s exited after drain (rc=%s)", self.name, rc)
             else:
                 now = time.time()
@@ -698,6 +715,8 @@ class Supervisor:
 
         want = None if self.stopping else desired_bot(local_now())
         want = self.apply_weekly_target(want)
+        if self.halted:
+            want = None
         if want is not None and want == self.gave_up_on:
             want = None
         elif want != self.gave_up_on:

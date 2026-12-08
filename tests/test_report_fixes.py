@@ -199,7 +199,7 @@ async def test_rate_limited_recheck_after_reconnect_keeps_tracking():
     async def limited(order_id):
         raise QFEXTradeError({"error_code": "RateLimited", "message": "slow down"})
     c.cancel_stop_order = limited
-    await s._reverify_orders_after_reconnect()
+    await s._reverify_stops_after_reconnect()
     assert s.stop_loss_order_id == "sl-1"
 
 
@@ -327,9 +327,10 @@ def test_post_target_pauses_without_pnl_snapshots():
 async def test_out_of_order_ack_does_not_double_count_fill():
     c = make_client()
     c.strategy = rec = _FillRecorder()
-    await c._handle_order_response(resp("o1", "FILLED", 0.0))
-    await c._handle_order_response(resp("o1", "ACK", 0.01, trade_id=None))   # older, arrives late
-    await c._handle_order_response(resp("o1", "FILLED", 0.0))               # duplicate
+    c._placed_qty.insert("c1", Decimal("0.01"))        # placed by this session
+    await c._handle_order_response(resp("o1", "FILLED", 0.0, coid="c1"))
+    await c._handle_order_response(resp("o1", "ACK", 0.01, coid="c1", trade_id=None))   # older, arrives late
+    await c._handle_order_response(resp("o1", "FILLED", 0.0, coid="c1"))               # duplicate
     assert rec.fills == [Decimal("0.01")], rec.fills
 
 
@@ -389,9 +390,11 @@ async def test_flip_to_same_size_replaces_wrong_side_stops():
         return {"final_order_response": {"status": "CANCELLED"}}
     c.cancel_stop_order = cancel_stop
     await s._manage_position(QUIET, Decimal("0.01"), Decimal("4000"))      # long
+    await s._wait_work()                                                  # order work runs as its own task
     assert sorted(c.placed) == [("SL", Side.SELL), ("TP", Side.SELL)], c.placed
     c.placed.clear()
     await s._manage_position(QUIET, Decimal("-0.01"), Decimal("4000"))     # flipped short
+    await s._wait_work()                                                  # order work runs as its own task
     assert sorted(c.stop_cancels) == ["SL-1", "TP-2"], c.stop_cancels
     assert sorted(c.placed) == [("SL", Side.BUY), ("TP", Side.BUY)], c.placed
 

@@ -4,6 +4,7 @@ import argparse
 from decimal import Decimal
 from typing import Dict, Any, Optional
 
+from qfex2.cli_helpers import decimal_arg
 from qfex2 import (
     QFEXTraderClient,
     QFEXConfig,
@@ -54,15 +55,15 @@ class ExampleMaker(TraderStrategy):
         self.ask_order_id: Optional[str] = None
 
     async def on_bbo(self, bbo: BBO) -> None:
-        # No symbol filter here: this client only ever subscribes to a
-        # single symbol (symbol_list=[args.symbol] in main()), so on_bbo
-        # can never actually fire for anything other than self.symbol —
-        # see _mds_subscribe in base_client.py, which subscribes to
-        # exactly self.cfg.symbol_list. If this script is ever changed to
-        # support multiple symbols again, this class's single-value
-        # self.symbol / self.bid_order_id / self.ask_order_id fields would
-        # ALSO need to become per-symbol structures — reintroducing a
+        # This client subscribes to a single symbol (symbol_list=
+        # [args.symbol] in main()); a BBO for any other symbol is still
+        # ignored rather than trusted to never arrive. If this script
+        # is ever changed to support multiple symbols again, this class's
+        # single-value self.symbol / self.bid_order_id / self.ask_order_id
+        # fields would ALSO need to become per-symbol structures — the
         # symbol filter alone would not be enough to make that safe.
+        if bbo.symbol != self.symbol:
+            return
         self.log_bbo(bbo)
 
         if not self.trading_enabled.is_set():
@@ -176,7 +177,7 @@ async def main() -> None:
     parser.add_argument(
         "--quantity",
         required=True,
-        type=Decimal,
+        type=decimal_arg,
         help="order size for both the resting bid and resting ask",
     )
     parser.add_argument(
